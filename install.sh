@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 set -eu
 
-REPO="kaventro/local-mcp"
+REPO="og-orca/local-mcp"
 BIN_DIR="${LOCAL_MCP_BIN_DIR:-$HOME/.local/bin}"
 TUNNEL_VERSION="v0.0.21"
 

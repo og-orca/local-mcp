@@ -11,7 +11,7 @@ Ultra-lightweight headless **MCP (Model Context Protocol)** server in **Rust** p
 ## One-line Install (macOS & Linux)
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/kaventro/local-mcp/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/og-orca/local-mcp/main/install.sh | sh
 ```
 
 The installer automatically:
