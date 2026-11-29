@@ -150,10 +150,24 @@ pub fn pick_key(
     })
 }
 
-/// Pure migration rule: copy the legacy file into the Keychain only when the file exists
-/// and the Keychain is empty. An existing Keychain entry always wins.
-pub fn should_migrate(file_present: bool, keychain_has_key: bool) -> bool {
-    file_present && !keychain_has_key
+/// What a Keychain lookup said. `NotFound` is the only answer that means "no entry".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyRead {
+    Found(String),
+    NotFound,
+    Error(String),
+}
+
+/// The Keychain boundary. The real one is `/usr/bin/security`; tests use a fake.
+pub trait KeyStore {
+    fn read(&self) -> KeyRead;
+    fn write(&self, key: &str) -> Result<(), String>;
+}
+
+/// Pure migration rule: copy the legacy file into the Keychain only when the file exists and
+/// the Keychain explicitly has no entry. A locked or failing Keychain is not "empty".
+pub fn should_migrate(file_present: bool, keychain: &KeyRead) -> bool {
+    file_present && *keychain == KeyRead::NotFound
 }
 
 /// The macOS login Keychain. Always passed explicitly, so no other default keychain is used.
@@ -205,46 +219,64 @@ fn keychain_available() -> bool {
         && keychain_ready(&keychain_path(), Path::new(SECURITY_BIN))
 }
 
-fn keychain_read() -> Result<Option<String>, String> {
-    let keychain = keychain_path();
-    let out = Command::new(SECURITY_BIN)
-        .args(["find-generic-password", "-s", KC_SERVICE, "-a", KC_ACCOUNT, "-w"])
-        .arg(&keychain)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|e| format!("Failed to run security: {e}"))?;
-    if !out.status.success() {
-        // Exit code 44 means "not found". Other failures are treated as "no key".
-        return Ok(None);
+/// `security` exit status for "item not found".
+const SECURITY_NOT_FOUND: i32 = 44;
+
+/// The real Keychain, through `/usr/bin/security`.
+struct SecurityStore;
+
+impl KeyStore for SecurityStore {
+    fn read(&self) -> KeyRead {
+        let out = match Command::new(SECURITY_BIN)
+            .args(["find-generic-password", "-s", KC_SERVICE, "-a", KC_ACCOUNT, "-w"])
+            .arg(keychain_path())
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            Ok(o) => o,
+            Err(e) => return KeyRead::Error(format!("Failed to run security: {e}")),
+        };
+        match out.status.code() {
+            Some(0) => {
+                let key = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if key.is_empty() { KeyRead::NotFound } else { KeyRead::Found(key) }
+            }
+            Some(SECURITY_NOT_FOUND) => KeyRead::NotFound,
+            Some(code) => KeyRead::Error(format!("Keychain lookup failed (security exit {code}).")),
+            None => KeyRead::Error("Keychain lookup was interrupted.".into()),
+        }
     }
-    let key = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    Ok((!key.is_empty()).then_some(key))
+
+    fn write(&self, key: &str) -> Result<(), String> {
+        let line = keychain_add_line(key, &keychain_path())?;
+        let mut child = Command::new(SECURITY_BIN)
+            .arg("-i")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to run security: {e}"))?;
+        {
+            let mut stdin = child.stdin.take().ok_or("security stdin unavailable")?;
+            stdin
+                .write_all(format!("{line}\n").as_bytes())
+                .map_err(|e| format!("Failed to send key to security: {e}"))?;
+        }
+        let status = child
+            .wait()
+            .map_err(|e| format!("security did not finish: {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("Failed to store the API key in the macOS Keychain.".into())
+        }
+    }
 }
 
-fn keychain_write(key: &str) -> Result<(), String> {
-    let line = keychain_add_line(key, &keychain_path())?;
-    let mut child = Command::new(SECURITY_BIN)
-        .arg("-i")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Failed to run security: {e}"))?;
-    {
-        let mut stdin = child.stdin.take().ok_or("security stdin unavailable")?;
-        stdin
-            .write_all(format!("{line}\n").as_bytes())
-            .map_err(|e| format!("Failed to send key to security: {e}"))?;
-    }
-    let status = child
-        .wait()
-        .map_err(|e| format!("security did not finish: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err("Failed to store the API key in the macOS Keychain.".into())
-    }
+/// The real store, when the Keychain can be used on this system.
+fn default_store() -> Option<SecurityStore> {
+    keychain_available().then_some(SecurityStore)
 }
 
 fn write_key_file(dir: &Path, key: &str) -> Result<(), String> {
@@ -267,17 +299,42 @@ fn read_key_file(dir: &Path) -> Result<Option<String>, String> {
 /// Finds the API key and says where it came from. Never returns it in a message.
 pub fn find_api_key() -> Result<Option<(KeySource, String)>, String> {
     let env_key = env::var("CONTROL_PLANE_API_KEY").ok();
-    // The env var wins outright, so the Keychain is not touched when it is set.
-    if let Some(found) = pick_key(env_key.as_deref(), None, None) {
+    let store = default_store();
+    find_api_key_with(
+        env_key.as_deref(),
+        store.as_ref().map(|s| s as &dyn KeyStore),
+        &config_dir(),
+    )
+}
+
+/// Lookup order: env, then Keychain (a hit stops here and the file is not read), then the
+/// legacy file. A Keychain error falls back to the file, or is returned when there is none.
+pub fn find_api_key_with(
+    env_key: Option<&str>,
+    store: Option<&dyn KeyStore>,
+    dir: &Path,
+) -> Result<Option<(KeySource, String)>, String> {
+    if let Some(found) = pick_key(env_key, None, None) {
         return Ok(Some(found));
     }
-    let keychain = if keychain_available() {
-        keychain_read()?
-    } else {
-        None
-    };
-    let file = read_key_file(&config_dir())?;
-    Ok(pick_key(None, keychain.as_deref(), file.as_deref()))
+    let mut keychain_error = None;
+    if let Some(store) = store {
+        match store.read() {
+            KeyRead::Found(key) => {
+                if let Some(found) = pick_key(None, Some(&key), None) {
+                    return Ok(Some(found));
+                }
+            }
+            KeyRead::NotFound => {}
+            KeyRead::Error(msg) => keychain_error = Some(msg),
+        }
+    }
+    let file = read_key_file(dir)?;
+    match (pick_key(None, None, file.as_deref()), keychain_error) {
+        (Some(found), _) => Ok(Some(found)),
+        (None, Some(msg)) => Err(msg),
+        (None, None) => Ok(None),
+    }
 }
 
 pub fn load_api_key() -> Result<String, String> {
@@ -292,7 +349,7 @@ pub fn save_api_key(key: &str) -> Result<(), String> {
         if !keychain.is_file() {
             return Err(format!("macOS login Keychain not found at {}", keychain.display()));
         }
-        keychain_write(key)?;
+        SecurityStore.write(key)?;
         let _ = fs::remove_file(api_key_file());
         Ok(())
     } else {
@@ -303,21 +360,33 @@ pub fn save_api_key(key: &str) -> Result<(), String> {
 
 /// Moves a legacy key file into the Keychain. Returns a one-line message when it did.
 pub fn migrate_legacy_key() -> Result<Option<String>, String> {
-    if !keychain_available() {
-        return Ok(None);
+    match default_store() {
+        Some(store) => migrate_legacy_key_with(&store, &config_dir()),
+        None => Ok(None),
     }
-    let path = api_key_file();
+}
+
+/// Migrates only when the Keychain says "not found". After writing, the entry is read back and
+/// compared; the legacy file is deleted only when they match.
+pub fn migrate_legacy_key_with(store: &dyn KeyStore, dir: &Path) -> Result<Option<String>, String> {
+    let path = dir.join("api-key");
     if !path.exists() {
         return Ok(None);
     }
-    let keychain_has_key = keychain_read()?.is_some();
-    if !should_migrate(true, keychain_has_key) {
+    let current = store.read();
+    if let KeyRead::Error(msg) = &current {
+        return Err(format!("Keychain not readable, legacy key file kept: {msg}"));
+    }
+    if !should_migrate(true, &current) {
         return Ok(None);
     }
-    let Some(key) = read_key_file(&config_dir())?.filter(|k| !k.is_empty()) else {
+    let Some(key) = read_key_file(dir)?.filter(|k| !k.is_empty()) else {
         return Ok(None);
     };
-    keychain_write(&key)?;
+    store.write(&key)?;
+    if store.read() != KeyRead::Found(key) {
+        return Err("Keychain read-back did not match; legacy key file kept.".into());
+    }
     fs::remove_file(&path).map_err(|e| format!("Stored key but could not remove old file: {e}"))?;
     Ok(Some(format!(
         "[local-mcp] Moved the OpenAI API key from {} to the macOS Keychain.",
@@ -370,11 +439,132 @@ mod tests {
     }
 
     #[test]
-    fn migration_only_when_file_exists_and_keychain_empty() {
-        assert!(should_migrate(true, false));
-        assert!(!should_migrate(true, true));
-        assert!(!should_migrate(false, false));
-        assert!(!should_migrate(false, true));
+    fn migration_only_when_file_exists_and_keychain_says_not_found() {
+        assert!(should_migrate(true, &KeyRead::NotFound));
+        assert!(!should_migrate(true, &KeyRead::Found("k".into())));
+        assert!(!should_migrate(true, &KeyRead::Error("locked".into())));
+        assert!(!should_migrate(false, &KeyRead::NotFound));
+    }
+
+    /// In-memory Keychain. Reads pop from a script; the last one repeats.
+    struct FakeStore {
+        reads: std::sync::Mutex<Vec<KeyRead>>,
+        write: Result<(), String>,
+        written: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FakeStore {
+        fn new(reads: Vec<KeyRead>, write: Result<(), String>) -> Self {
+            Self { reads: std::sync::Mutex::new(reads), write, written: Default::default() }
+        }
+        fn writes(&self) -> Vec<String> {
+            self.written.lock().unwrap().clone()
+        }
+    }
+
+    impl KeyStore for FakeStore {
+        fn read(&self) -> KeyRead {
+            let mut r = self.reads.lock().unwrap();
+            if r.len() > 1 { r.remove(0) } else { r[0].clone() }
+        }
+        fn write(&self, key: &str) -> Result<(), String> {
+            self.written.lock().unwrap().push(key.to_string());
+            self.write.clone()
+        }
+    }
+
+    fn dir_with_key_file(tag: &str, key: &str) -> PathBuf {
+        let dir = temp_dir(tag);
+        write_key_file(&dir, key).unwrap();
+        dir
+    }
+
+    #[test]
+    fn keychain_hit_short_circuits_and_never_touches_the_file() {
+        let dir = temp_dir("find-found");
+        fs::create_dir_all(dir.join("api-key")).unwrap(); // a directory: reading it fails
+        let store = FakeStore::new(vec![KeyRead::Found("kc-key".into())], Ok(()));
+        let got = find_api_key_with(None, Some(&store), &dir).unwrap();
+        assert_eq!(got, Some((KeySource::Keychain, "kc-key".to_string())));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn env_wins_before_keychain_is_read() {
+        let dir = temp_dir("find-env");
+        let store = FakeStore::new(vec![KeyRead::Error("must not be read".into())], Ok(()));
+        let got = find_api_key_with(Some("env-key"), Some(&store), &dir).unwrap();
+        assert_eq!(got, Some((KeySource::Env, "env-key".to_string())));
+    }
+
+    #[test]
+    fn not_found_falls_back_to_the_file() {
+        let dir = dir_with_key_file("find-nf", "file-key");
+        let store = FakeStore::new(vec![KeyRead::NotFound], Ok(()));
+        let got = find_api_key_with(None, Some(&store), &dir).unwrap();
+        assert_eq!(got, Some((KeySource::File, "file-key".to_string())));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn locked_keychain_uses_the_file_if_present_else_returns_the_error() {
+        let dir = dir_with_key_file("find-locked", "file-key");
+        let store = FakeStore::new(vec![KeyRead::Error("locked".into())], Ok(()));
+        let got = find_api_key_with(None, Some(&store), &dir).unwrap();
+        assert_eq!(got, Some((KeySource::File, "file-key".to_string())));
+        fs::remove_dir_all(&dir).unwrap();
+
+        let empty = temp_dir("find-locked-nofile");
+        let err = find_api_key_with(None, Some(&store), &empty).unwrap_err();
+        assert!(err.contains("locked"));
+    }
+
+    #[test]
+    fn migration_moves_the_file_after_a_matching_read_back() {
+        let dir = dir_with_key_file("mig-ok", "file-key");
+        let store = FakeStore::new(
+            vec![KeyRead::NotFound, KeyRead::Found("file-key".into())],
+            Ok(()),
+        );
+        let msg = migrate_legacy_key_with(&store, &dir).unwrap();
+        assert!(msg.is_some());
+        assert_eq!(store.writes(), vec!["file-key".to_string()]);
+        assert!(!dir.join("api-key").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn migration_skips_when_keychain_has_a_key_or_is_in_error() {
+        for first in [KeyRead::Found("other".into()), KeyRead::Error("denied".into())] {
+            let dir = dir_with_key_file("mig-skip", "file-key");
+            let store = FakeStore::new(vec![first], Ok(()));
+            let _ = migrate_legacy_key_with(&store, &dir);
+            assert!(store.writes().is_empty());
+            assert!(dir.join("api-key").exists());
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn migration_keeps_the_file_when_the_write_fails() {
+        let dir = dir_with_key_file("mig-wfail", "file-key");
+        let store = FakeStore::new(vec![KeyRead::NotFound], Err("write failed".into()));
+        assert!(migrate_legacy_key_with(&store, &dir).is_err());
+        assert!(dir.join("api-key").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn migration_keeps_the_file_when_the_read_back_differs() {
+        let dir = dir_with_key_file("mig-mismatch", "file-key");
+        let store = FakeStore::new(
+            vec![KeyRead::NotFound, KeyRead::Found("different".into())],
+            Ok(()),
+        );
+        let err = migrate_legacy_key_with(&store, &dir).unwrap_err();
+        assert!(err.contains("read-back"));
+        assert!(dir.join("api-key").exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

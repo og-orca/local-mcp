@@ -14,9 +14,13 @@ pub const MAX_RUNNING: usize = 16;
 pub const MAX_FINISHED: usize = 32;
 pub const FINISHED_TTL_MS: u64 = 10 * 60 * 1000;
 const KILL_GRACE: Duration = Duration::from_secs(2);
+/// How long a session waits for pipe readers after the leader exited.
+pub const DRAIN_GRACE: Duration = Duration::from_secs(2);
 const TRUNCATED_MARK: &str = "... (output truncated)\n";
+pub const INCOMPLETE_NOTE: &str =
+    "... (output may be incomplete: a child process still holds the pipe)\n";
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -32,29 +36,79 @@ fn now_ms() -> u64 {
 // ---------------------------------------------------------------------------
 
 /// Appends `data`, keeping only the last `cap` bytes. Sets `truncated` when bytes were dropped.
+/// After a cut, the partial first word is dropped too, so no half token is ever shown.
 pub fn append_capped(pending: &mut Vec<u8>, truncated: &mut bool, data: &[u8], cap: usize) {
     pending.extend_from_slice(data);
     if pending.len() > cap {
         let excess = pending.len() - cap;
         pending.drain(..excess);
+        let skip = pending
+            .iter()
+            .position(u8::is_ascii_whitespace)
+            .unwrap_or(pending.len());
+        pending.drain(..skip);
         *truncated = true;
     }
 }
 
-/// Drains unread output as text. A marker line leads the text when bytes were dropped.
-pub fn take_text(pending: &mut Vec<u8>, truncated: &mut bool) -> String {
+/// Drains unread bytes as text. An incomplete UTF-8 sequence at the end stays in `pending`
+/// until more bytes arrive, unless `flush` is set. Invalid bytes become U+FFFD.
+pub fn decode_pending(pending: &mut Vec<u8>, flush: bool) -> String {
     let mut out = String::new();
-    if std::mem::take(truncated) {
-        out.push_str(TRUNCATED_MARK);
+    let mut at = 0;
+    while at < pending.len() {
+        match std::str::from_utf8(&pending[at..]) {
+            Ok(text) => {
+                out.push_str(text);
+                at = pending.len();
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                out.push_str(&String::from_utf8_lossy(&pending[at..at + valid]));
+                at += valid;
+                match e.error_len() {
+                    Some(n) => {
+                        out.push('\u{fffd}');
+                        at += n;
+                    }
+                    None if flush => {
+                        out.push('\u{fffd}');
+                        at = pending.len();
+                    }
+                    None => break,
+                }
+            }
+        }
     }
-    out.push_str(&String::from_utf8_lossy(pending));
-    pending.clear();
+    pending.drain(..at);
     out
+}
+
+/// What the end of a session waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Drain {
+    Wait,
+    Complete,
+    Incomplete,
+}
+
+/// Pure rule: a session is final once the leader exited and both pipe readers hit EOF, or
+/// `DRAIN_GRACE` after the exit (a descendant may keep the pipe open). Never while a kill runs.
+pub fn drain_decision(since_exit: Option<Duration>, readers_left: usize, terminating: bool) -> Drain {
+    match since_exit {
+        None => Drain::Wait,
+        Some(_) if terminating => Drain::Wait,
+        Some(_) if readers_left == 0 => Drain::Complete,
+        Some(elapsed) if elapsed >= DRAIN_GRACE => Drain::Incomplete,
+        Some(_) => Drain::Wait,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Running,
+    /// A kill was requested and the process group is not gone yet. Not a terminal state.
+    Terminating,
     Exited(i32),
     Killed,
 }
@@ -62,6 +116,7 @@ pub enum State {
 pub fn status_text(state: State) -> String {
     match state {
         State::Running => "running".into(),
+        State::Terminating => "terminating".into(),
         State::Exited(code) => format!("exited {code}"),
         State::Killed => "killed".into(),
     }
@@ -70,7 +125,7 @@ pub fn status_text(state: State) -> String {
 /// Only a non-zero exit or a kill counts as an error result.
 pub fn is_error(state: State) -> bool {
     match state {
-        State::Running => false,
+        State::Running | State::Terminating => false,
         State::Exited(code) => code != 0,
         State::Killed => true,
     }
@@ -151,6 +206,12 @@ fn signal_group(pid: u32, sig: libc::c_int) {
     }
 }
 
+/// True while any process is left in the group led by `pid` (EPERM still means it exists).
+pub fn group_exists(pid: u32) -> bool {
+    let rc = unsafe { libc::killpg(pid as libc::pid_t, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
 /// Force-kills a whole process group. Used by run_command on timeout.
 pub fn kill_group(pid: u32) {
     signal_group(pid, libc::SIGKILL);
@@ -165,11 +226,16 @@ pub fn shell_command(command: &str, cwd: &Path) -> Command {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
+    scrub_env(&mut cmd);
+    cmd
+}
+
+/// Removes secret-looking names from the current process environment as seen by `cmd`.
+pub fn scrub_env(cmd: &mut Command) {
     apply_scrub(
-        &mut cmd,
+        cmd,
         std::env::vars_os().map(|(k, _)| k.to_string_lossy().into_owned()),
     );
-    cmd
 }
 
 pub fn caffeinate_args(pid: u32) -> Vec<String> {
@@ -208,11 +274,11 @@ impl KeepAwake {
 
     fn release(&self) {
         let mut g = lock(&self.state);
-        if g.0.dec() {
-            if let Some(mut child) = g.1.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+        if g.0.dec()
+            && let Some(mut child) = g.1.take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 
@@ -234,19 +300,60 @@ impl Drop for Hold {
 // Sessions
 // ---------------------------------------------------------------------------
 
+/// Test seam: holds both pipe readers back until opened.
+pub struct Gate {
+    open: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Gate {
+    #[cfg(test)]
+    pub fn closed() -> Arc<Self> {
+        Arc::new(Self { open: Mutex::new(false), cv: Condvar::new() })
+    }
+
+    #[cfg(test)]
+    pub fn open(&self) {
+        *lock(&self.open) = true;
+        self.cv.notify_all();
+    }
+
+    fn wait(&self) {
+        let mut g = lock(&self.open);
+        while !*g {
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
 struct Inner {
     pending: Vec<u8>,
     truncated: bool,
-    exit: Option<i32>,
-    kill_requested: bool,
+    redactor: secrets::Redactor,
+    /// Leader exit code and when it was reaped.
+    exit: Option<(i32, Instant)>,
+    readers_left: usize,
+    /// A kill was requested. Cleared of meaning once `killed` is set.
+    terminating: bool,
+    kill_sent: bool,
+    /// The process group was seen empty (ESRCH). No signal is sent after this.
+    group_gone: bool,
+    killed: bool,
+    /// Terminal: output drained (or given up on) and the slot released.
+    done: bool,
+    incomplete: bool,
+    incomplete_reported: bool,
     finished_at: Option<u64>,
+    hold: Option<Hold>,
 }
 
 fn state_of(inner: &Inner) -> State {
-    if inner.kill_requested {
+    if inner.killed {
         State::Killed
-    } else if let Some(code) = inner.exit {
-        State::Exited(code)
+    } else if inner.terminating {
+        State::Terminating
+    } else if inner.done {
+        State::Exited(inner.exit.map_or(-1, |(code, _)| code))
     } else {
         State::Running
     }
@@ -266,22 +373,28 @@ impl Session {
         state_of(&lock(&self.inner))
     }
 
+    /// A session holds a slot while it runs or is being terminated.
     pub fn is_running(&self) -> bool {
-        self.state() == State::Running
+        matches!(self.state(), State::Running | State::Terminating)
     }
 
     pub fn finished_at(&self) -> Option<u64> {
-        lock(&self.inner).finished_at
+        let g = lock(&self.inner);
+        if g.terminating && !g.killed {
+            None
+        } else {
+            g.finished_at
+        }
     }
 
-    /// Waits until the command ends, `wait` passes, or (when `on_output`) new output arrives.
-    /// Then drains the unread output.
+    /// Waits until the session is final, `wait` passes, or (when `on_output`) new output
+    /// arrives. Then returns the state and the masked, not yet returned output.
     pub fn collect(&self, wait: Duration, on_output: bool) -> (State, String) {
         let deadline = Instant::now() + wait;
         let mut g = lock(&self.inner);
         loop {
             let now = Instant::now();
-            if g.exit.is_some() || (on_output && !g.pending.is_empty()) || now >= deadline {
+            if g.done || (on_output && !g.pending.is_empty()) || now >= deadline {
                 break;
             }
             let (next, _) = self
@@ -290,17 +403,128 @@ impl Session {
                 .unwrap_or_else(|e| e.into_inner());
             g = next;
         }
-        let text = {
-            let inner = &mut *g;
-            take_text(&mut inner.pending, &mut inner.truncated)
-        };
-        (state_of(&g), text)
+        let inner = &mut *g;
+        let last = inner.done;
+        let text = decode_pending(&mut inner.pending, last);
+        let mut out = String::new();
+        if std::mem::take(&mut inner.truncated) {
+            // Bytes before the gap are final: flush them before the marker.
+            out.push_str(&inner.redactor.flush());
+            out.push_str(TRUNCATED_MARK);
+        }
+        out.push_str(&inner.redactor.push(&text, last));
+        if last && inner.incomplete && !inner.incomplete_reported {
+            inner.incomplete_reported = true;
+            out.push_str(INCOMPLETE_NOTE);
+        }
+        (state_of(inner), out)
+    }
+
+    /// Marks the session terminal. Returns the keep-awake hold; drop it outside the lock.
+    fn finish(g: &mut Inner, incomplete: bool) -> Option<Hold> {
+        if !g.done {
+            g.done = true;
+            g.incomplete = incomplete;
+            g.finished_at = Some(now_ms());
+        }
+        g.hold.take()
+    }
+
+    /// Sends `sig` to the group, only while the group is known to exist. The caller holds the
+    /// session lock, so a signal never races with the waiter that confirms the group is gone.
+    fn signal_locked(&self, g: &mut Inner, sig: libc::c_int) -> bool {
+        if g.group_gone {
+            return false;
+        }
+        if !group_exists(self.pid) {
+            g.group_gone = true;
+            return false;
+        }
+        signal_group(self.pid, sig);
+        true
+    }
+
+    fn poll_group_gone(&self, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        loop {
+            {
+                let mut g = lock(&self.inner);
+                if g.group_gone || !group_exists(self.pid) {
+                    g.group_gone = true;
+                    return true;
+                }
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// SIGTERM to the group, then SIGKILL when the group (not just the leader) is still there
+    /// after the grace period. The session is `Terminating` until the group is gone, then
+    /// `Killed`; the slot and the keep-awake hold are released only at that point.
+    pub fn kill(&self) -> State {
+        {
+            let mut g = lock(&self.inner);
+            if g.killed {
+                return State::Killed;
+            }
+            if !g.terminating {
+                if g.group_gone {
+                    // Nothing left to signal: the session just finishes draining.
+                    drop(g);
+                    self.wait_done(DRAIN_GRACE + Duration::from_millis(500));
+                    return self.state();
+                }
+                g.terminating = true;
+                self.signal_locked(&mut g, libc::SIGTERM);
+            }
+        }
+        let mut gone = self.poll_group_gone(KILL_GRACE);
+        if !gone {
+            {
+                let mut g = lock(&self.inner);
+                if !g.kill_sent {
+                    g.kill_sent = true;
+                    self.signal_locked(&mut g, libc::SIGKILL);
+                }
+            }
+            gone = self.poll_group_gone(Duration::from_secs(2));
+        }
+        if gone {
+            self.finish_killed();
+        }
+        self.state()
+    }
+
+    /// The group is gone: let the readers reach EOF, then publish `Killed` and free the slot.
+    fn finish_killed(&self) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut g = lock(&self.inner);
+        while g.readers_left > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (next, _) = self
+                .cv
+                .wait_timeout(g, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            g = next;
+        }
+        let incomplete = g.readers_left > 0;
+        g.killed = true;
+        let hold = Self::finish(&mut g, incomplete);
+        drop(g);
+        drop(hold);
+        self.cv.notify_all();
     }
 
     fn wait_done(&self, wait: Duration) -> bool {
         let deadline = Instant::now() + wait;
         let mut g = lock(&self.inner);
-        while g.exit.is_none() {
+        while !g.done {
             let now = Instant::now();
             if now >= deadline {
                 return false;
@@ -313,27 +537,13 @@ impl Session {
         }
         true
     }
-
-    /// SIGTERM to the group, SIGKILL after the grace period. Returns the final state.
-    pub fn kill(&self) -> State {
-        {
-            let mut g = lock(&self.inner);
-            if g.exit.is_some() {
-                return state_of(&g);
-            }
-            g.kill_requested = true;
-        }
-        signal_group(self.pid, libc::SIGTERM);
-        if !self.wait_done(KILL_GRACE) {
-            signal_group(self.pid, libc::SIGKILL);
-            self.wait_done(Duration::from_secs(1));
-        }
-        self.state()
-    }
 }
 
-fn spawn_reader<R: Read + Send + 'static>(session: Arc<Session>, mut stream: R) {
+fn spawn_reader<R: Read + Send + 'static>(session: Arc<Session>, mut stream: R, gate: Option<Arc<Gate>>) {
     thread::spawn(move || {
+        if let Some(gate) = gate {
+            gate.wait();
+        }
         let mut buf = [0u8; 8192];
         loop {
             match stream.read(&mut buf) {
@@ -353,6 +563,41 @@ fn spawn_reader<R: Read + Send + 'static>(session: Arc<Session>, mut stream: R) 
                 }
             }
         }
+        lock(&session.inner).readers_left -= 1;
+        session.cv.notify_all();
+    });
+}
+
+/// Reaps the leader, then publishes the final state once the readers are done (see
+/// `drain_decision`). While a kill runs, the kill owns the final state.
+fn spawn_waiter(session: Arc<Session>, mut child: Child) {
+    thread::spawn(move || {
+        let code = child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
+        let mut g = lock(&session.inner);
+        g.exit = Some((code, Instant::now()));
+        if !group_exists(session.pid) {
+            g.group_gone = true;
+        }
+        session.cv.notify_all();
+        loop {
+            if g.done {
+                break;
+            }
+            let since = g.exit.map(|(_, at)| at.elapsed());
+            let verdict = drain_decision(since, g.readers_left, g.terminating);
+            if verdict != Drain::Wait {
+                let hold = Session::finish(&mut g, verdict == Drain::Incomplete);
+                drop(g);
+                drop(hold);
+                break;
+            }
+            let (next, _) = session
+                .cv
+                .wait_timeout(g, Duration::from_millis(100))
+                .unwrap_or_else(|e| e.into_inner());
+            g = next;
+        }
+        session.cv.notify_all();
     });
 }
 
@@ -379,6 +624,16 @@ impl Manager {
     /// Starts a session. The map lock is held across the check and the insert, so the running
     /// limit cannot be passed by two starts at once.
     pub fn start(&self, command: &str, cwd: &Path) -> Result<Arc<Session>, String> {
+        self.start_gated(command, cwd, None)
+    }
+
+    /// `start` with an optional gate that holds the pipe readers back (tests).
+    pub fn start_gated(
+        &self,
+        command: &str,
+        cwd: &Path,
+        gate: Option<Arc<Gate>>,
+    ) -> Result<Arc<Session>, String> {
         let mut map = lock(&self.sessions);
         prune_locked(&mut map);
         let running = map.values().filter(|s| s.is_running()).count();
@@ -392,6 +647,8 @@ impl Manager {
             .spawn()
             .map_err(|e| format!("Failed to start shell: {e}"))?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
         let session = Arc::new(Session {
             id,
             command: command.to_string(),
@@ -400,33 +657,31 @@ impl Manager {
             inner: Mutex::new(Inner {
                 pending: Vec::new(),
                 truncated: false,
+                redactor: secrets::Redactor::default(),
                 exit: None,
-                kill_requested: false,
+                readers_left: usize::from(stdout.is_some()) + usize::from(stderr.is_some()),
+                terminating: false,
+                kill_sent: false,
+                group_gone: false,
+                killed: false,
+                done: false,
+                incomplete: false,
+                incomplete_reported: false,
                 finished_at: None,
+                hold: Some(self.keep_awake.hold()),
             }),
             cv: Condvar::new(),
         });
         map.insert(id, Arc::clone(&session));
         drop(map);
 
-        if let Some(out) = child.stdout.take() {
-            spawn_reader(Arc::clone(&session), out);
+        if let Some(out) = stdout {
+            spawn_reader(Arc::clone(&session), out, gate.clone());
         }
-        if let Some(err) = child.stderr.take() {
-            spawn_reader(Arc::clone(&session), err);
+        if let Some(err) = stderr {
+            spawn_reader(Arc::clone(&session), err, gate);
         }
-        let hold = self.keep_awake.hold();
-        let waiter = Arc::clone(&session);
-        thread::spawn(move || {
-            let _hold = hold;
-            let code = child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
-            {
-                let mut g = lock(&waiter.inner);
-                g.exit = Some(code);
-                g.finished_at = Some(now_ms());
-            }
-            waiter.cv.notify_all();
-        });
+        spawn_waiter(Arc::clone(&session), child);
         Ok(session)
     }
 
@@ -462,22 +717,49 @@ mod tests {
     }
 
     #[test]
-    fn append_keeps_only_the_tail_and_flags_truncation() {
+    fn append_keeps_the_tail_and_drops_the_partial_first_word() {
         let mut pending = Vec::new();
         let mut truncated = false;
-        append_capped(&mut pending, &mut truncated, b"abcdef", 4);
-        assert_eq!(pending, b"cdef");
+        append_capped(&mut pending, &mut truncated, b"aaaa bbbb cccc", 9);
+        // The cut leaves "bb cccc"; the partial word "bb" goes too.
+        assert_eq!(pending, b" cccc");
         assert!(truncated);
     }
 
     #[test]
-    fn take_text_marks_truncation_once_then_clears() {
-        let mut pending = b"tail".to_vec();
-        let mut truncated = true;
-        let first = take_text(&mut pending, &mut truncated);
-        assert_eq!(first, "... (output truncated)\ntail");
-        let second = take_text(&mut pending, &mut truncated);
-        assert_eq!(second, "");
+    fn append_without_overflow_changes_nothing() {
+        let mut pending = Vec::new();
+        let mut truncated = false;
+        append_capped(&mut pending, &mut truncated, b"abc def", 100);
+        assert_eq!(pending, b"abc def");
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn decode_keeps_an_incomplete_utf8_tail_until_flushed() {
+        let mut pending = "a\u{e9}".as_bytes()[..2].to_vec(); // "a" + first byte of e-acute
+        assert_eq!(decode_pending(&mut pending, false), "a");
+        pending.push("\u{e9}".as_bytes()[1]);
+        assert_eq!(decode_pending(&mut pending, false), "\u{e9}");
+        let mut cut = vec![0xc3];
+        assert_eq!(decode_pending(&mut cut, true), "\u{fffd}");
+        assert!(cut.is_empty());
+    }
+
+    #[test]
+    fn drain_waits_for_readers_up_to_two_seconds_after_exit() {
+        let s = Duration::from_secs;
+        assert_eq!(drain_decision(None, 0, false), Drain::Wait);
+        assert_eq!(drain_decision(Some(s(0)), 0, false), Drain::Complete);
+        assert_eq!(drain_decision(Some(s(1)), 2, false), Drain::Wait);
+        assert_eq!(drain_decision(Some(s(2)), 1, false), Drain::Incomplete);
+        assert_eq!(drain_decision(Some(s(5)), 0, true), Drain::Wait);
+    }
+
+    #[test]
+    fn terminating_is_not_terminal_and_not_an_error() {
+        assert_eq!(status_text(State::Terminating), "terminating");
+        assert!(!is_error(State::Terminating));
     }
 
     #[test]
@@ -589,5 +871,102 @@ mod tests {
         for s in ids {
             s.kill();
         }
+    }
+
+    fn group_alive(s: &Session) -> bool {
+        group_exists(s.pid)
+    }
+
+    #[test]
+    fn final_bytes_survive_a_reader_that_drains_after_the_leader_exited() {
+        let m = fresh_manager();
+        let gate = Gate::closed();
+        let s = m
+            .start_gated("printf last-bytes", &std::env::temp_dir(), Some(Arc::clone(&gate)))
+            .unwrap();
+        // Wait until the leader has exited while both readers are still gated.
+        let t0 = Instant::now();
+        while lock(&s.inner).exit.is_none() {
+            assert!(t0.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(10));
+        }
+        let (state, early) = s.collect(Duration::from_millis(200), false);
+        assert_eq!(state, State::Running, "no terminal state before the readers finish");
+        assert_eq!(early, "");
+        gate.open();
+        let (state, out) = s.collect(Duration::from_secs(10), false);
+        assert_eq!(state, State::Exited(0));
+        assert!(out.contains("last-bytes"), "output was {out:?}");
+        assert!(!out.contains("incomplete"));
+    }
+
+    #[test]
+    fn a_descendant_holding_the_pipe_ends_the_session_as_incomplete_after_two_seconds() {
+        let m = fresh_manager();
+        let s = m.start("echo first; sleep 30 &", &std::env::temp_dir()).unwrap();
+        let started = Instant::now();
+        let (state, out) = s.collect(Duration::from_secs(10), false);
+        let waited = started.elapsed();
+        assert_eq!(state, State::Exited(0));
+        assert!(out.contains("first"));
+        assert!(out.contains("output may be incomplete: a child process still holds the pipe"));
+        assert!(waited >= Duration::from_millis(1500) && waited < Duration::from_secs(6), "{waited:?}");
+        // The leftover sleep is still ours to clean up: kill reaches it.
+        assert!(group_alive(&s));
+        assert_eq!(s.kill(), State::Killed);
+        assert!(!group_alive(&s));
+    }
+
+    #[test]
+    fn kill_escalates_when_a_member_ignores_sigterm_and_outlives_the_leader() {
+        let m = fresh_manager();
+        let dir = std::env::temp_dir();
+        let s = m.start("(trap '' TERM; exec sleep 30) & wait", &dir).unwrap();
+        thread::sleep(Duration::from_millis(400)); // let the subshell install its trap
+        let killer = {
+            let s = Arc::clone(&s);
+            thread::spawn(move || s.kill())
+        };
+        thread::sleep(Duration::from_millis(700));
+        // SIGTERM took the leader, but the group lives: not terminal, slot and hold kept.
+        assert_eq!(s.state(), State::Terminating);
+        assert!(s.is_running());
+        assert_eq!(m.keep_awake().active(), 1);
+        assert!(group_alive(&s));
+        let started = Instant::now();
+        assert_eq!(killer.join().unwrap(), State::Killed);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!group_alive(&s), "SIGKILL must remove the whole group");
+        assert_eq!(m.keep_awake().active(), 0);
+        assert!(!s.is_running());
+    }
+
+    #[test]
+    fn kill_on_a_finished_session_with_no_group_sends_nothing() {
+        let m = fresh_manager();
+        let s = m.start("true", &std::env::temp_dir()).unwrap();
+        let (state, _) = s.collect(Duration::from_secs(10), false);
+        assert_eq!(state, State::Exited(0));
+        assert!(!group_alive(&s));
+        assert_eq!(s.kill(), State::Exited(0));
+    }
+
+    #[test]
+    fn multi_poll_output_never_shows_a_split_secret() {
+        let m = fresh_manager();
+        let key = format!("sk-{}", "Q1w2E3r4T5y6U7i8O9p0A1s2D3f4G5h6");
+        let (head, tail) = key.split_at(10);
+        let cmd = format!("printf 'start {head}'; sleep 0.6; printf '{tail} end\\n'");
+        let s = m.start(&cmd, &std::env::temp_dir()).unwrap();
+        let mut all = String::new();
+        loop {
+            let (state, out) = s.collect(Duration::from_millis(200), false);
+            assert!(!out.contains(head), "leaked a partial key: {out:?}");
+            all.push_str(&out);
+            if state != State::Running {
+                break;
+            }
+        }
+        assert_eq!(all, "start [OpenAI key hidden by local-mcp] end\n");
     }
 }

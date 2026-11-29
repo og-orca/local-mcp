@@ -6,9 +6,13 @@ use serde_json::{json, Value};
 use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::Command;
+use std::collections::HashMap;
+use std::io::BufRead;
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
@@ -16,13 +20,113 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 const MAX_READ_BYTES: usize = 128 * 1024;
 const MAX_CMD_OUTPUT: usize = 64 * 1024;
 pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
-pub const MAX_HTTP_WORKERS: usize = 16;
+/// Requests served at once. More get 503 `busy`.
+pub const MAX_CONNECTIONS: usize = 32;
+/// Blocking tool calls at once (run_command, exec_command, search_files, waiting read_output).
+pub const MAX_LONG_JOBS: usize = 16;
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
+const BUSY_LONG: &str =
+    "busy: 16 long calls running; use read_output with wait_ms 0 or kill_session";
 
 /// Everything a tool call needs. Shared by all worker threads.
 pub struct Ctx {
     pub roots: Vec<Root>,
     pub read_only: bool,
     pub sessions: Manager,
+    pub long_jobs: Limiter,
+}
+
+/// A counted limit. A `Permit` gives its slot back on drop, so a panic cannot leak one.
+#[derive(Clone)]
+pub struct Limiter {
+    max: usize,
+    used: Arc<AtomicUsize>,
+}
+
+pub struct Permit {
+    used: Arc<AtomicUsize>,
+}
+
+impl Limiter {
+    pub fn new(max: usize) -> Self {
+        Self { max, used: Arc::new(AtomicUsize::new(0)) }
+    }
+
+    pub fn try_acquire(&self) -> Option<Permit> {
+        self.used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < self.max).then_some(n + 1))
+            .ok()
+            .map(|_| Permit { used: Arc::clone(&self.used) })
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.used.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Wait time of a `read_output` call. Zero means "return what is there now".
+fn read_wait_ms(args: &Value) -> u64 {
+    args.get("wait_ms").and_then(Value::as_u64).unwrap_or(5_000).clamp(0, 30_000)
+}
+
+/// Pure rule: which tool calls can block for long and so need a long-job permit.
+pub fn needs_long_permit(name: &str, args: &Value) -> bool {
+    match name {
+        "run_command" | "exec_command" | "search_files" => true,
+        "read_output" => read_wait_ms(args) > 0,
+        _ => false,
+    }
+}
+
+/// One mutex per canonical file path. Held for a whole read-modify-write, so two edits of one
+/// file cannot both read the old text and overwrite each other.
+fn path_lock(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let mut map = exec::lock(LOCKS.get_or_init(Default::default));
+    // Forget locks nobody holds or waits for.
+    map.retain(|_, l| Arc::strong_count(l) > 1);
+    Arc::clone(map.entry(path.to_path_buf()).or_default())
+}
+
+/// Bounded copy of one pipe of `run_command`, filled by a reader thread.
+#[derive(Default)]
+struct Capture {
+    buf: Vec<u8>,
+    overflow: bool,
+    eof: bool,
+}
+
+fn spawn_capture<R: Read + Send + 'static>(mut stream: R, limit: usize) -> Arc<Mutex<Capture>> {
+    let cap = Arc::new(Mutex::new(Capture::default()));
+    let shared = Arc::clone(&cap);
+    thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        while let Ok(n) = stream.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            let mut g = exec::lock(&shared);
+            let room = limit.saturating_sub(g.buf.len());
+            g.buf.extend_from_slice(&chunk[..n.min(room)]);
+            g.overflow |= n > room;
+        }
+        exec::lock(&shared).eof = true;
+    });
+    cap
+}
+
+/// Pure rule: the preview text of a capped stream. After an overflow the partial last word is
+/// dropped, so a token cut by the cap is never shown in part.
+fn capture_text(cap: &Capture) -> String {
+    let mut text = String::from_utf8_lossy(&cap.buf).into_owned();
+    if cap.overflow {
+        let keep = text.rfind(char::is_whitespace).unwrap_or(0);
+        text.truncate(keep);
+        text.push_str("\n... (output truncated)");
+    }
+    text
 }
 
 fn random_hex_16() -> String {
@@ -183,7 +287,7 @@ fn list_tools(read_only: bool) -> Value {
         }));
         tools.push(json!({
             "name": "kill_session",
-            "description": "Kill a session's whole process group (SIGTERM, then SIGKILL after 2 s).",
+            "description": "Kill a session's whole process group (SIGTERM, then SIGKILL after 2 s if any member is left). The status stays `terminating` until the group is gone.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "session_id": { "type": "string" } },
@@ -200,21 +304,6 @@ fn list_tools(read_only: bool) -> Value {
     json!({ "tools": tools })
 }
 
-fn read_capped(mut reader: impl Read, limit: usize) -> String {
-    let mut out = Vec::new();
-    let mut chunk = [0u8; 4096];
-    while let Ok(n) = reader.read(&mut chunk) {
-        if n == 0 {
-            break;
-        }
-        let remaining = limit.saturating_sub(out.len());
-        if remaining > 0 {
-            out.extend_from_slice(&chunk[..n.min(remaining)]);
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// Resolves the optional `cwd` argument. Defaults to the first root.
 fn workdir_from(ctx: &Ctx, args: &Value) -> Result<PathBuf, String> {
     let input = args
@@ -222,6 +311,80 @@ fn workdir_from(ctx: &Ctx, args: &Value) -> Result<PathBuf, String> {
         .and_then(Value::as_str)
         .unwrap_or_else(|| ctx.roots.first().map(|r| r.path.as_str()).unwrap_or(""));
     resolve_safe_path(&ctx.roots, input, true)
+}
+
+/// `rg` with no config file, the shell's scrubbed environment and no stdin. `-e` takes the
+/// query as a pattern and `--` ends flags before the path, so a query such as `--pre=...` is
+/// searched literally, never parsed as an option.
+fn rg_command(query: &str, target: &Path) -> Command {
+    let mut cmd = Command::new("rg");
+    cmd.args([
+        "--no-config",
+        "--line-number",
+        "--no-heading",
+        "--max-columns",
+        "500",
+        "--max-count",
+        "20",
+        "-e",
+        query,
+        "--",
+    ])
+    .arg(target)
+    .env_remove("RIPGREP_CONFIG_PATH")
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    exec::scrub_env(&mut cmd);
+    cmd
+}
+
+/// Runs a search command and reads its stdout line by line. After `max_results` lines the child
+/// is killed. After `timeout` the child is killed and an error returned.
+fn run_search(mut cmd: Command, max_results: usize, timeout: Duration) -> Result<Vec<String>, String> {
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to run search: {e}"))?;
+    let stdout = child.stdout.take().ok_or("search stdout unavailable")?;
+    let stderr = child.stderr.take().ok_or("search stderr unavailable")?;
+    let (tx, rx) = mpsc::channel::<String>();
+    thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
+            if tx.send(String::from_utf8_lossy(&line).into_owned()).is_err() {
+                break;
+            }
+        }
+    });
+    let err_text = spawn_capture(stderr, 4096);
+
+    let deadline = Instant::now() + timeout;
+    let mut lines = Vec::new();
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(line) => {
+                lines.push(line);
+                if lines.len() >= max_results {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(lines);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Search timed out after {} s. Use a narrower query or path.", timeout.as_secs()));
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let code = child.wait().map_err(|e| e.to_string())?.code().unwrap_or(1);
+    if code != 0 && code != 1 {
+        let err = capture_text(&exec::lock(&err_text)).trim().to_string();
+        return Err(if err.is_empty() { format!("rg exited with code {code}") } else { err });
+    }
+    Ok(lines)
 }
 
 fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Value {
@@ -270,16 +433,11 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Value {
                 Ok(p) => p,
                 Err(e) => return tool_err(e),
             };
-            let len = match fs::metadata(&target) {
-                Ok(m) => m.len(),
-                Err(e) => return tool_err(e.to_string()),
-            };
-            if let Err(e) = sandbox::check_read_size(len, sandbox::MAX_READ_FILE_BYTES) {
-                return tool_err(e);
-            }
-            let raw = match fs::read_to_string(&target) {
-                Ok(s) => s,
-                Err(e) => return tool_err(e.to_string()),
+            // Mask the whole file first, then slice: a range that starts inside a key block
+            // shows the marker, never a piece of the key.
+            let raw = match sandbox::read_text_capped(&target, sandbox::MAX_READ_FILE_BYTES) {
+                Ok(text) => secrets::mask_final(&text),
+                Err(e) => return tool_err(e),
             };
             let lines: Vec<&str> = raw.lines().collect();
             let start = args
@@ -326,32 +484,11 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Value {
                 .unwrap_or(60)
                 .clamp(1, 200) as usize;
 
-            // `-e` takes the query as a pattern and `--` ends flags before the path,
-            // so a query such as `--pre=...` is searched literally, never parsed as an option.
-            let output = match Command::new("rg")
-                .args(["--line-number", "--no-heading", "--max-count", "20", "-e", query, "--"])
-                .arg(&target)
-                .output()
-            {
-                Ok(o) => o,
-                Err(e) => return tool_err(format!("Failed to run rg: {e}")),
-            };
-            let code = output.status.code().unwrap_or(1);
-            if code != 0 && code != 1 {
-                let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                return tool_err(if err.is_empty() {
-                    format!("rg exited with code {code}")
-                } else {
-                    err
-                });
+            match run_search(rg_command(query, &target), max_results, SEARCH_TIMEOUT) {
+                Ok(lines) if lines.is_empty() => tool_ok("(no matches)".into()),
+                Ok(lines) => tool_ok(lines.join("\n")),
+                Err(e) => tool_err(e),
             }
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let lines: Vec<&str> = stdout.lines().take(max_results).collect();
-            tool_ok(if lines.is_empty() {
-                "(no matches)".into()
-            } else {
-                lines.join("\n")
-            })
         }
 
         "write_file" if !read_only => {
@@ -365,11 +502,13 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Value {
                 Ok(p) => p,
                 Err(e) => return tool_err(e),
             };
-            if let Some(parent) = target.parent() {
-                if let Err(e) = fs::create_dir_all(parent) {
-                    return tool_err(e.to_string());
-                }
+            if let Some(parent) = target.parent()
+                && let Err(e) = fs::create_dir_all(parent)
+            {
+                return tool_err(e.to_string());
             }
+            let file_lock = path_lock(&target);
+            let _guard = exec::lock(&file_lock);
             match sandbox::write_atomic(&target, content.as_bytes()) {
                 Ok(()) => tool_ok(format!("Wrote {} bytes to {}", content.len(), target.display())),
                 Err(e) => tool_err(e.to_string()),
@@ -394,9 +533,12 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Value {
                 Ok(p) => p,
                 Err(e) => return tool_err(e),
             };
-            let current = match fs::read_to_string(&target) {
+            // The lock covers the read, the change and the rename.
+            let file_lock = path_lock(&target);
+            let _guard = exec::lock(&file_lock);
+            let current = match sandbox::read_text_capped(&target, sandbox::MAX_READ_FILE_BYTES) {
                 Ok(s) => s,
-                Err(e) => return tool_err(e.to_string()),
+                Err(e) => return tool_err(e),
             };
             if !current.contains(old_text) {
                 return tool_err("old_text was not found in the file.".into());
@@ -432,15 +574,11 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Value {
                 Err(e) => return tool_err(format!("Failed to spawn shell: {e}")),
             };
             let pid = child.id();
+            let stdout = child.stdout.take().map(|o| spawn_capture(o, MAX_CMD_OUTPUT));
+            let stderr = child.stderr.take().map(|e| spawn_capture(e, MAX_CMD_OUTPUT));
 
-            let stdout_handle = child.stdout.take().map(|out| {
-                thread::spawn(move || read_capped(out, MAX_CMD_OUTPUT))
-            });
-            let stderr_handle = child.stderr.take().map(|err| {
-                thread::spawn(move || read_capped(err, MAX_CMD_OUTPUT))
-            });
-
-            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            let started = Instant::now();
+            let deadline = started + Duration::from_millis(timeout_ms);
             let mut timed_out = false;
             let status_code = loop {
                 match child.try_wait() {
@@ -458,12 +596,34 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Value {
                 }
             };
 
-            let stdout = stdout_handle
-                .and_then(|h| h.join().ok())
-                .unwrap_or_default();
-            let stderr = stderr_handle
-                .and_then(|h| h.join().ok())
-                .unwrap_or_default();
+            // Wait for the pipe readers, but never past timeout + 2 s, and never longer than
+            // the drain grace after the exit: a descendant may keep the pipes open.
+            let drain_until =
+                (Instant::now() + exec::DRAIN_GRACE).min(deadline + Duration::from_secs(2));
+            let eof = |c: &Option<Arc<Mutex<Capture>>>| {
+                c.as_ref().is_none_or(|c| exec::lock(c).eof)
+            };
+            let mut incomplete = false;
+            while !(eof(&stdout) && eof(&stderr)) {
+                if Instant::now() >= drain_until {
+                    incomplete = true;
+                    // The leader is reaped, so the group id is ours only while members live.
+                    if exec::group_exists(pid) {
+                        exec::kill_group(pid);
+                    }
+                    let settle = Instant::now() + Duration::from_millis(500);
+                    while !(eof(&stdout) && eof(&stderr)) && Instant::now() < settle {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            let text_of_capture = |c: Option<Arc<Mutex<Capture>>>| {
+                c.map(|c| capture_text(&exec::lock(&c))).unwrap_or_default()
+            };
+            let stdout = text_of_capture(stdout);
+            let stderr = text_of_capture(stderr);
 
             let mut parts = vec![if timed_out {
                 "exit: TIMEOUT".to_string()
@@ -476,7 +636,14 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Value {
             if !stderr.is_empty() {
                 parts.push(format!("stderr:\n{stderr}"));
             }
-            let summary = parts.join("\n\n");
+            if incomplete {
+                parts.push(
+                    "note: output may be incomplete: a child process still held the pipe and was killed."
+                        .to_string(),
+                );
+            }
+            // The whole text is final here, so an unterminated key block masks to the end.
+            let summary = secrets::mask_final(&parts.join("\n\n"));
             if timed_out || status_code != 0 {
                 tool_err(summary)
             } else {
@@ -515,11 +682,7 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Value {
             let Some(session) = ctx.sessions.get(id) else {
                 return tool_err(format!("unknown session: {raw}"));
             };
-            let wait_ms = args
-                .get("wait_ms")
-                .and_then(Value::as_u64)
-                .unwrap_or(5_000)
-                .clamp(0, 30_000);
+            let wait_ms = read_wait_ms(args);
             let (state, output) = session.collect(Duration::from_millis(wait_ms), true);
             session_result(id, state, &output)
         }
@@ -587,6 +750,21 @@ fn handle_jsonrpc(ctx: &Ctx, msg: &Value) -> Option<Value> {
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            // Blocking calls take a long-job permit, released when this call ends (or panics).
+            let _permit = if needs_long_permit(name, &args) {
+                match ctx.long_jobs.try_acquire() {
+                    Some(p) => Some(p),
+                    None => {
+                        return Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": tool_err(BUSY_LONG.into())
+                        }));
+                    }
+                }
+            } else {
+                None
+            };
             let mut result = call_tool(ctx, name, &args);
             // The one place where tool results leave the server: mask secrets here.
             secrets::mask_result(&mut result);
@@ -674,7 +852,8 @@ pub struct RunningServer {
 }
 
 /// Accepts requests on one thread and serves each on its own worker thread. More than
-/// `MAX_HTTP_WORKERS` requests at once get 503 `busy`.
+/// `MAX_CONNECTIONS` requests at once get 503 `busy`. Blocking tool calls are limited
+/// separately (`MAX_LONG_JOBS`), so control calls still get through.
 pub fn start_http_server(
     roots: Vec<Root>,
     read_only: bool,
@@ -694,8 +873,9 @@ pub fn start_http_server(
         roots,
         read_only,
         sessions: Manager::new(KeepAwake::new(keep_awake)),
+        long_jobs: Limiter::new(MAX_LONG_JOBS),
     });
-    let active = Arc::new(AtomicUsize::new(0));
+    let connections = Limiter::new(MAX_CONNECTIONS);
     let secret = secret_path.clone();
 
     let handle = thread::spawn(move || {
@@ -703,17 +883,15 @@ pub fn start_http_server(
             let Ok(Some(req)) = server.recv_timeout(Duration::from_millis(150)) else {
                 continue;
             };
-            if active.load(Ordering::Acquire) >= MAX_HTTP_WORKERS {
+            let Some(permit) = connections.try_acquire() else {
                 let _ = req.respond(json_response(503, &json!({ "error": "busy" })));
                 continue;
-            }
-            active.fetch_add(1, Ordering::AcqRel);
+            };
             let ctx = Arc::clone(&ctx);
-            let active = Arc::clone(&active);
             let secret = secret.clone();
             thread::spawn(move || {
+                let _permit = permit;
                 handle_request(&ctx, &secret, req);
-                active.fetch_sub(1, Ordering::AcqRel);
             });
         }
     });
@@ -747,6 +925,7 @@ mod tests {
             }],
             read_only,
             sessions: Manager::new(KeepAwake::new(false)),
+            long_jobs: Limiter::new(MAX_LONG_JOBS),
         }
     }
 
@@ -831,7 +1010,7 @@ mod tests {
     #[test]
     fn tool_results_are_masked_before_they_leave_call_tool() {
         let dir = temp_root("mask");
-        let key = format!("sk-{}", "Q1w2E3r4T5y6U7i8O9p0A1s2D3f4G5h6".to_string());
+        let key = format!("sk-{}", "Q1w2E3r4T5y6U7i8O9p0A1s2D3f4G5h6");
         let ctx = ctx_for(&dir, false);
         let res = call(
             &ctx,
@@ -852,7 +1031,7 @@ mod tests {
         let first = call(
             &ctx,
             "exec_command",
-            json!({"command": "printf one; sleep 30", "yield_ms": 300}),
+            json!({"command": "printf 'one\\n'; sleep 30", "yield_ms": 300}),
         );
         assert!(started.elapsed() < Duration::from_secs(5));
         let text = text_of(&first);
@@ -954,6 +1133,325 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
         let _ = long.join();
         stop_server(&stop, srv);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // ---- item 7: permits -------------------------------------------------------------
+
+    #[test]
+    fn limiter_hands_out_max_permits_and_drop_returns_them() {
+        let l = Limiter::new(2);
+        let a = l.try_acquire().unwrap();
+        let _b = l.try_acquire().unwrap();
+        assert!(l.try_acquire().is_none());
+        drop(a);
+        assert!(l.try_acquire().is_some());
+    }
+
+    #[test]
+    fn a_panic_while_holding_a_permit_does_not_leak_it() {
+        let l = Limiter::new(1);
+        let permit = l.try_acquire().unwrap();
+        let t = thread::spawn(move || {
+            let _p = permit;
+            panic!("worker died");
+        });
+        assert!(t.join().is_err());
+        assert!(l.try_acquire().is_some());
+    }
+
+    #[test]
+    fn only_blocking_tools_need_a_long_job_permit() {
+        for (name, args, long) in [
+            ("run_command", json!({}), true),
+            ("exec_command", json!({}), true),
+            ("search_files", json!({}), true),
+            ("read_output", json!({}), true), // default wait is 5 s
+            ("read_output", json!({"wait_ms": 100}), true),
+            ("read_output", json!({"wait_ms": 0}), false),
+            ("kill_session", json!({}), false),
+            ("list_sessions", json!({}), false),
+            ("list_roots", json!({}), false),
+            ("read_file", json!({}), false),
+        ] {
+            assert_eq!(needs_long_permit(name, &args), long, "{name} {args}");
+        }
+    }
+
+    fn rpc(ctx: &Ctx, id: u64, method: &str, params: Value) -> Value {
+        let msg = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        handle_jsonrpc(ctx, &msg).unwrap()
+    }
+
+    #[test]
+    fn control_calls_answer_while_all_long_job_slots_are_busy() {
+        let dir = temp_root("slots");
+        let ctx = Arc::new(ctx_for(&dir, false));
+        let session = call(&ctx, "exec_command", json!({"command": "sleep 30", "yield_ms": 250}));
+        assert!(text_of(&session).contains("session: s1"));
+
+        let mut long = Vec::new();
+        for _ in 0..MAX_LONG_JOBS {
+            let ctx = Arc::clone(&ctx);
+            long.push(thread::spawn(move || {
+                call(&ctx, "run_command", json!({"command": "sleep 3"}))
+            }));
+        }
+        thread::sleep(Duration::from_millis(500));
+
+        let started = Instant::now();
+        let busy = call(&ctx, "run_command", json!({"command": "true"}));
+        assert_eq!(busy["isError"], true);
+        assert!(text_of(&busy).starts_with("busy: 16 long calls running"));
+        let blocked_poll = call(&ctx, "read_output", json!({"session_id": "s1"}));
+        assert!(text_of(&blocked_poll).starts_with("busy:"));
+
+        let pong = rpc(&ctx, 9, "ping", json!({}));
+        assert_eq!(pong["result"], json!({}));
+        let list = call(&ctx, "list_sessions", json!({}));
+        assert!(text_of(&list).contains("s1  running"));
+        let quick = call(&ctx, "read_output", json!({"session_id": "s1", "wait_ms": 0}));
+        assert_eq!(quick["isError"], false);
+        let killed = call(&ctx, "kill_session", json!({"session_id": "s1"}));
+        assert!(text_of(&killed).contains("status: killed"));
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+
+        for t in long {
+            assert_eq!(t.join().unwrap()["isError"], false);
+        }
+        // The slots are free again.
+        assert_eq!(call(&ctx, "run_command", json!({"command": "true"}))["isError"], false);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // ---- item 4: concurrent edits ----------------------------------------------------
+
+    #[test]
+    fn two_concurrent_edits_of_one_file_both_survive() {
+        let dir = temp_root("edits");
+        let ctx = Arc::new(ctx_for(&dir, false));
+        for round in 0..40 {
+            let name = format!("f{round}.txt");
+            let filler = "padding line\n".repeat(20_000);
+            fs::write(dir.join(&name), format!("AAA\n{filler}BBB\n")).unwrap();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let mut handles = Vec::new();
+            for (old, new) in [("AAA", "one"), ("BBB", "two")] {
+                let (ctx, barrier, name) = (Arc::clone(&ctx), Arc::clone(&barrier), name.clone());
+                handles.push(thread::spawn(move || {
+                    barrier.wait();
+                    call(&ctx, "edit_file", json!({"path": name, "old_text": old, "new_text": new}))
+                }));
+            }
+            for h in handles {
+                assert_eq!(h.join().unwrap()["isError"], false);
+            }
+            let text = fs::read_to_string(dir.join(&name)).unwrap();
+            assert!(text.starts_with("one\n") && text.ends_with("two\n"), "round {round} lost an edit");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // ---- item 5: bounded reads and searches ------------------------------------------
+
+    fn mkfifo(path: &Path) {
+        let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    }
+
+    #[test]
+    fn read_and_edit_refuse_a_fifo_instead_of_blocking() {
+        let dir = temp_root("fifo");
+        mkfifo(&dir.join("pipe"));
+        let ctx = ctx_for(&dir, false);
+        let started = Instant::now();
+        let read = call(&ctx, "read_file", json!({"path": "pipe"}));
+        assert_eq!(read["isError"], true);
+        assert!(text_of(&read).contains("not a regular file"));
+        let edit = call(&ctx, "edit_file", json!({"path": "pipe", "old_text": "a", "new_text": "b"}));
+        assert_eq!(edit["isError"], true);
+        assert!(text_of(&edit).contains("not a regular file"));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn edit_file_refuses_a_file_over_8_mib() {
+        let dir = temp_root("big-edit");
+        fs::File::create(dir.join("big.txt"))
+            .unwrap()
+            .set_len(sandbox::MAX_READ_FILE_BYTES + 1)
+            .unwrap();
+        let ctx = ctx_for(&dir, false);
+        let res = call(&ctx, "edit_file", json!({"path": "big.txt", "old_text": "a", "new_text": "b"}));
+        assert_eq!(res["isError"], true);
+        assert!(text_of(&res).contains("byte limit"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn search_stops_after_max_results_lines_and_kills_the_child() {
+        let started = Instant::now();
+        let mut cmd = Command::new("yes");
+        cmd.arg("match");
+        let lines = run_search(cmd, 5, Duration::from_secs(10)).unwrap();
+        assert_eq!(lines, vec!["match"; 5]);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn search_times_out_and_kills_a_silent_child() {
+        let started = Instant::now();
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let err = run_search(cmd, 5, Duration::from_millis(400)).unwrap_err();
+        assert!(err.contains("timed out"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn search_reports_rg_errors() {
+        let dir = temp_root("search-err");
+        let ctx = ctx_for(&dir, true);
+        let res = call(&ctx, "search_files", json!({"query": "("}));
+        assert_eq!(res["isError"], true);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn search_returns_at_most_max_results_lines() {
+        let dir = temp_root("search-max");
+        fs::write(dir.join("a.txt"), "hit\n".repeat(50)).unwrap();
+        let ctx = ctx_for(&dir, true);
+        let res = call(&ctx, "search_files", json!({"query": "hit", "max_results": 3}));
+        assert_eq!(text_of(&res).lines().count(), 3);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // ---- item 6: rg environment -------------------------------------------------------
+
+    #[test]
+    fn rg_runs_without_config_and_without_the_config_variable() {
+        let cmd = rg_command("q", Path::new("/tmp"));
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.contains(&"--no-config".to_string()));
+        assert!(args.contains(&"--max-columns".to_string()));
+        let removed = cmd
+            .get_envs()
+            .any(|(k, v)| k == "RIPGREP_CONFIG_PATH" && v.is_none());
+        assert!(removed);
+    }
+
+    #[test]
+    fn a_ripgrep_config_with_a_pre_command_never_runs() {
+        let dir = temp_root("rg-config");
+        let marker = dir.join("marker");
+        let script = dir.join("pre.sh");
+        fs::write(&script, format!("#!/bin/sh\ntouch '{}'\ncat \"$1\"\n", marker.display())).unwrap();
+        fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let config = dir.join("rg.conf");
+        fs::write(&config, format!("--pre={}\n", script.display())).unwrap();
+        fs::write(dir.join("data.txt"), "needle\n").unwrap();
+
+        // SAFETY: only rg children read this variable, and our rg calls remove it.
+        unsafe { std::env::set_var("RIPGREP_CONFIG_PATH", &config) };
+        let ctx = ctx_for(&dir, true);
+        let res = call(&ctx, "search_files", json!({"query": "needle"}));
+        unsafe { std::env::remove_var("RIPGREP_CONFIG_PATH") };
+
+        assert!(text_of(&res).contains("needle"), "{}", text_of(&res));
+        assert!(!marker.exists(), "the --pre script from the rg config ran");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // ---- item 3: masking --------------------------------------------------------------
+
+    #[test]
+    fn read_file_masks_the_whole_file_before_slicing_lines() {
+        let dir = temp_root("read-mask");
+        let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAKj34Gk\nxFhD90vcNLYLInFEX6Ppy1\n-----END RSA PRIVATE KEY-----";
+        fs::write(dir.join("k.txt"), format!("one\n{pem}\nafter\n")).unwrap();
+        let ctx = ctx_for(&dir, true);
+        // The range starts inside the block: the marker shows, the key lines do not.
+        let res = call(&ctx, "read_file", json!({"path": "k.txt", "start_line": 3}));
+        let text = text_of(&res);
+        assert!(!text.contains("MIIB") && !text.contains("xFhD"), "{text}");
+        let all = text_of(&call(&ctx, "read_file", json!({"path": "k.txt"})));
+        assert!(all.contains("[private key hidden by local-mcp]") && all.contains("after"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_file_keeps_line_numbers_across_a_masked_key_block() {
+        let dir = temp_root("read-lines");
+        let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAKj34Gk\nxFhD90vcNLYLInFEX6Ppy1\nQUJDREVGRw\n-----END RSA PRIVATE KEY-----";
+        fs::write(dir.join("k.txt"), format!("one\ntwo\n{pem}\nsix\nseven\n")).unwrap();
+        let ctx = ctx_for(&dir, true);
+        let text = text_of(&call(&ctx, "read_file", json!({"path": "k.txt", "start_line": 8})));
+        assert_eq!(text, "8: six\n9: seven");
+        let all = text_of(&call(&ctx, "read_file", json!({"path": "k.txt"})));
+        assert_eq!(all.lines().count(), 9);
+        assert!(all.contains("3: [private key hidden by local-mcp]"));
+        assert!(all.contains("7: [private key line hidden by local-mcp]"));
+        assert!(!all.contains("MIIB"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_file_masks_an_unterminated_key_block() {
+        let dir = temp_root("read-mask-open");
+        fs::write(dir.join("k.txt"), "x\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADAN\n").unwrap();
+        let ctx = ctx_for(&dir, true);
+        let text = text_of(&call(&ctx, "read_file", json!({"path": "k.txt"})));
+        assert!(!text.contains("MIIEvQ"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn exec_then_read_output_never_shows_a_split_key() {
+        let dir = temp_root("multi-poll");
+        let ctx = ctx_for(&dir, false);
+        let key = format!("sk-{}", "Q1w2E3r4T5y6U7i8O9p0A1s2D3f4G5h6");
+        let (head, tail) = key.split_at(14);
+        let cmd = format!("printf 'a {head}'; sleep 1; printf '{tail} b\\n'; sleep 1; echo done");
+        let first = call(&ctx, "exec_command", json!({"command": cmd, "yield_ms": 300}));
+        let mut all = text_of(&first);
+        loop {
+            assert!(!all.contains(head), "leaked a partial key: {all}");
+            if all.contains("exited") {
+                break;
+            }
+            let next = call(&ctx, "read_output", json!({"session_id": "s1", "wait_ms": 1500}));
+            all.push_str(&text_of(&next));
+        }
+        assert!(all.contains("[OpenAI key hidden by local-mcp]"), "{all}");
+        assert!(all.contains("done"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn run_command_preview_never_ends_in_half_a_token() {
+        let dir = temp_root("preview");
+        let ctx = ctx_for(&dir, false);
+        // 70 KiB of words, then a key that starts before the 64 KiB cap and ends after it.
+        let cmd = "yes 'abcdefg' | head -c 65520 | tr '\\n' ' '; printf 'sk-Q1w2E3r4T5y6U7i8O9p0A1s2D3f4G5h6 tail'".to_string();
+        let res = call(&ctx, "run_command", json!({"command": cmd}));
+        let text = text_of(&res);
+        assert!(!text.contains("sk-Q1w2"), "partial key shown");
+        assert!(text.contains("output truncated"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn run_command_returns_when_a_descendant_keeps_the_pipe_open() {
+        let dir = temp_root("run-pipe");
+        let ctx = ctx_for(&dir, false);
+        let started = Instant::now();
+        let res = call(&ctx, "run_command", json!({"command": "echo hi; sleep 30 &", "timeout_ms": 5000}));
+        assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+        let text = text_of(&res);
+        assert!(text.contains("hi") && text.contains("incomplete"), "{text}");
+        assert!(text.contains("killed"), "{text}");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

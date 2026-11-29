@@ -62,9 +62,9 @@ local-mcp uninstall-service
 | `kill_session` | Stop a background session's whole process group (SIGTERM, then SIGKILL after 2 s) | Disabled |
 | `list_sessions` | List background sessions with status, folder and the start of the command | Disabled |
 
-Limits: at most 16 background sessions run at once, and each keeps the last 256 KiB of unread output. Finished sessions are forgotten after 10 minutes. `read_file` refuses files over 8 MiB; use `search_files` for those. `write_file` and `edit_file` write through a temp file and rename it, so a crash never leaves a half-written file.
+Limits: at most 16 background sessions run at once, and each keeps the last 256 KiB of unread output. Finished sessions are forgotten after 10 minutes. `read_file` and `edit_file` refuse files over 8 MiB and anything that is not a regular file; use `search_files` for big files. `write_file` and `edit_file` write through a 0600 temp file and rename it, so a crash never leaves a half-written file, and edits of one file are applied one at a time. `search_files` runs `rg --no-config` with the same scrubbed environment, stops after `max_results` lines and gives up after 20 s. A session is reported as finished only after its output is read (or 2 s after the command ended if a child process still holds the pipe). `kill_session` shows `terminating` until the whole process group is gone.
 
-Commands and search queries never see your API keys: variables with `API_KEY`, `SECRET`, `TOKEN` or `PASSWORD` in their name are removed from the command's environment. Tool output is scanned for common key shapes (OpenAI, Anthropic, GitHub, AWS, Stripe, Slack, Google, JWTs, private keys) and each one is replaced with `[<kind> hidden by local-mcp]`. Files on disk are not changed.
+Commands and search queries never see your API keys: variables with `API_KEY`, `SECRET`, `TOKEN` or `PASSWORD` in their name are removed from the command's environment. Tool output is scanned for common key shapes (OpenAI, Anthropic, GitHub, AWS, Stripe, Slack, Google, JWTs, private keys) and each one is replaced with `[<kind> hidden by local-mcp]`. Files on disk are not changed. Masking is best-effort pattern matching, not a guarantee: a secret in an unknown shape is not caught, and a command can still read anything the OS user can read. Commands run as your OS user; masking never changes the number of lines (a hidden key block keeps one marker line per line); the approved roots limit the file tools, not what a shell command can do.
 
 ## CLI Commands
 
@@ -88,7 +88,7 @@ Commands and search queries never see your API keys: variables with `API_KEY`, `
 - Config is stored in `~/.config/local-mcp-bridge/config.json` (`0600`).
 - Your OpenAI Restricted API key is stored in the macOS login Keychain (service `local-mcp`, account `openai-api-key`). `set-key` and `setup` write it through `security -i` on stdin, so the key never appears on a command line. Lookup order: `CONTROL_PLANE_API_KEY` env var, then Keychain, then the old file. An old `~/.config/local-mcp-bridge/api-key` is moved into the Keychain automatically on the next run and deleted. On Linux the key stays in that file (`0600`).
 - The key reaches `tunnel-client` only through the `CONTROL_PLANE_API_KEY` environment variable, never through CLI arguments or logs.
-- The HTTP server accepts bodies up to 4 MiB; larger bodies get `413`. It handles up to 16 requests at once; more get `503 busy`.
+- The HTTP server accepts bodies up to 4 MiB; larger bodies get `413`. It handles up to 32 requests at once; more get `503 busy`. At most 16 blocking tool calls (`run_command`, `exec_command`, `search_files`, `read_output` with a wait) run at once; more get a `busy` tool error, while `ping`, `tools/list`, `list_sessions`, `kill_session` and `read_output` with `wait_ms` 0 still answer at once.
 - File tools validate canonical paths against approved roots.
 - `run_command` and `exec_command` run with your normal OS user privileges (use `--read-only` to disable writes and shell execution).
 
