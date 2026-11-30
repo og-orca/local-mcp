@@ -339,6 +339,41 @@ fn rg_command(query: &str, target: &Path) -> Command {
     cmd
 }
 
+/// Splits an rg hit `path:line:text`.
+fn parse_hit(hit: &str) -> Option<(&str, usize, &str)> {
+    let mut from = 0;
+    while let Some(i) = hit[from..].find(':') {
+        let colon = from + i;
+        let rest = &hit[colon + 1..];
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 && rest[digits..].starts_with(':') {
+            return Some((&hit[..colon], rest[..digits].parse().ok()?, &rest[digits + 1..]));
+        }
+        from = colon + 1;
+    }
+    None
+}
+
+/// A hit line has lost its context: the key header may be lines away. For files that mention a
+/// private key, take the line from the whole masked file (masking keeps line numbers).
+fn mask_hits(hits: Vec<String>) -> Vec<String> {
+    let mut files: HashMap<String, Option<Vec<String>>> = HashMap::new();
+    hits.into_iter()
+        .map(|hit| {
+            let Some((path, n, _)) = parse_hit(&hit) else { return hit };
+            let masked = files.entry(path.to_string()).or_insert_with(|| {
+                let text = sandbox::read_text_capped(Path::new(path), sandbox::MAX_READ_FILE_BYTES).ok()?;
+                text.contains("PRIVATE KEY")
+                    .then(|| secrets::mask_final(&text).lines().map(str::to_string).collect())
+            });
+            match masked.as_ref().and_then(|lines| lines.get(n.wrapping_sub(1))) {
+                Some(line) => format!("{path}:{n}:{line}"),
+                None => hit,
+            }
+        })
+        .collect()
+}
+
 /// Runs a search command and reads its stdout line by line. After `max_results` lines the child
 /// is killed. After `timeout` the child is killed and an error returned.
 fn run_search(mut cmd: Command, max_results: usize, timeout: Duration) -> Result<Vec<String>, String> {
@@ -486,7 +521,7 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Value {
 
             match run_search(rg_command(query, &target), max_results, SEARCH_TIMEOUT) {
                 Ok(lines) if lines.is_empty() => tool_ok("(no matches)".into()),
-                Ok(lines) => tool_ok(lines.join("\n")),
+                Ok(lines) => tool_ok(mask_hits(lines).join("\n")),
                 Err(e) => tool_err(e),
             }
         }
@@ -1316,6 +1351,28 @@ mod tests {
         let res = call(&ctx, "search_files", json!({"query": "("}));
         assert_eq!(res["isError"], true);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_body_only_search_hit_inside_a_key_block_is_masked() {
+        let dir = temp_root("search-pem");
+        fs::write(
+            dir.join("k.pem"),
+            "head\n-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAKj34Gk\nQUJDREVG\n-----END RSA PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        let ctx = ctx_for(&dir, true);
+        let text = text_of(&call(&ctx, "search_files", json!({"query": "MIIBOg"})));
+        assert!(text.contains(":3:"), "{text}");
+        assert!(!text.contains("MIIBOg"), "{text}");
+        assert!(text.contains("[private key line hidden by local-mcp]"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn hit_lines_parse_into_path_line_and_text() {
+        assert_eq!(parse_hit("/a/b.txt:12:some: text"), Some(("/a/b.txt", 12, "some: text")));
+        assert_eq!(parse_hit("no hit here"), None);
     }
 
     #[test]

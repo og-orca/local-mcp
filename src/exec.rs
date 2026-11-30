@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -329,7 +331,6 @@ impl Gate {
 struct Inner {
     pending: Vec<u8>,
     truncated: bool,
-    redactor: secrets::Redactor,
     /// Leader exit code and when it was reaped.
     exit: Option<(i32, Instant)>,
     readers_left: usize,
@@ -405,14 +406,13 @@ impl Session {
         }
         let inner = &mut *g;
         let last = inner.done;
+        // `pending` holds text the readers already redacted, so a cut cannot lose key context.
         let text = decode_pending(&mut inner.pending, last);
         let mut out = String::new();
         if std::mem::take(&mut inner.truncated) {
-            // Bytes before the gap are final: flush them before the marker.
-            out.push_str(&inner.redactor.flush());
             out.push_str(TRUNCATED_MARK);
         }
-        out.push_str(&inner.redactor.push(&text, last));
+        out.push_str(&text);
         if last && inner.incomplete && !inner.incomplete_reported {
             inner.incomplete_reported = true;
             out.push_str(INCOMPLETE_NOTE);
@@ -544,25 +544,32 @@ fn spawn_reader<R: Read + Send + 'static>(session: Arc<Session>, mut stream: R, 
         if let Some(gate) = gate {
             gate.wait();
         }
+        // Each pipe is redacted on arrival, before the lossy ring buffer, with its own state.
+        let mut redactor = secrets::Redactor::default();
+        let mut raw = Vec::new();
         let mut buf = [0u8; 8192];
+        let publish = |text: String| {
+            if text.is_empty() {
+                return;
+            }
+            let mut g = lock(&session.inner);
+            let inner = &mut *g;
+            append_capped(&mut inner.pending, &mut inner.truncated, text.as_bytes(), MAX_PENDING_BYTES);
+            drop(g);
+            session.cv.notify_all();
+        };
         loop {
             match stream.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    {
-                        let mut g = lock(&session.inner);
-                        let inner = &mut *g;
-                        append_capped(
-                            &mut inner.pending,
-                            &mut inner.truncated,
-                            &buf[..n],
-                            MAX_PENDING_BYTES,
-                        );
-                    }
-                    session.cv.notify_all();
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = decode_pending(&mut raw, false);
+                    publish(redactor.push(&text, false));
                 }
             }
         }
+        let text = decode_pending(&mut raw, true);
+        publish(redactor.push(&text, true));
         lock(&session.inner).readers_left -= 1;
         session.cv.notify_all();
     });
@@ -657,7 +664,6 @@ impl Manager {
             inner: Mutex::new(Inner {
                 pending: Vec::new(),
                 truncated: false,
-                redactor: secrets::Redactor::default(),
                 exit: None,
                 readers_left: usize::from(stdout.is_some()) + usize::from(stderr.is_some()),
                 terminating: false,
@@ -968,5 +974,56 @@ mod tests {
             }
         }
         assert_eq!(all, "start [OpenAI key hidden by local-mcp] end\n");
+    }
+
+    /// Runs `cmd`, collecting only after it has fully exited, and returns every response.
+    fn run_to_end(cmd: &str) -> String {
+        let m = fresh_manager();
+        let s = m.start(cmd, &std::env::temp_dir()).unwrap();
+        let mut all = String::new();
+        loop {
+            let (state, out) = s.collect(Duration::from_secs(10), false);
+            all.push_str(&out);
+            if state != State::Running {
+                return all;
+            }
+        }
+    }
+
+    fn temp_file(tag: &str, text: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("local-mcp-exec-{tag}-{}", std::process::id()));
+        std::fs::write(&p, text).unwrap();
+        p
+    }
+
+    #[test]
+    fn a_ring_buffer_cut_right_after_the_begin_line_never_shows_the_key_body() {
+        let begin = "-----BEGIN RSA PRIVATE KEY-----\n";
+        let rest = "MIIBOgIBAAJBAKj34GkxFhD90vcNLYLInFEX6Ppy1\nQUJDREVGR0hJSktM\n-----END RSA PRIVATE KEY-----\n";
+        let pem = format!("{begin}{rest}");
+        // Several filler sizes put the cut at, before and after the end of the BEGIN line.
+        for delta in [-40i64, -1, 0, 1, 40] {
+            let filler = (MAX_PENDING_BYTES as i64 - rest.len() as i64 + delta) as usize;
+            // One file: the key, then exactly `filler` bytes of ordinary lines.
+            let lines = "x".repeat(79) + "\n";
+            let text = format!("{pem}{}", &lines.repeat(filler / 80 + 1)[..filler]);
+            let pem_file = temp_file("pem", &text);
+            let all = run_to_end(&format!("cat '{}'", pem_file.display()));
+            std::fs::remove_file(&pem_file).unwrap();
+            assert!(!all.contains("MIIBOg") && !all.contains("QUJDRE"), "delta {delta}: body shown");
+        }
+    }
+
+    #[test]
+    fn a_key_larger_than_the_ring_buffer_is_hidden_across_the_gap() {
+        let body = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\n".repeat(9_000); // ~330 KiB
+        let pem_file = temp_file(
+            "bigpem",
+            &format!("before\n-----BEGIN PRIVATE KEY-----\n{body}-----END PRIVATE KEY-----\nafter\n"),
+        );
+        let all = run_to_end(&format!("cat '{}'", pem_file.display()));
+        std::fs::remove_file(&pem_file).unwrap();
+        assert!(!all.contains("QUJDRE"), "key body shown");
+        assert!(all.contains("after"));
     }
 }

@@ -5,6 +5,8 @@ use std::sync::OnceLock;
 /// One masking rule: a kind label and a pattern. `accept` can reject a match.
 struct Rule {
     kind: &'static str,
+    /// A match always contains one of these, so a text without any skips the regex.
+    anchors: &'static [&'static str],
     re: Regex,
     accept: fn(&str) -> bool,
 }
@@ -21,34 +23,40 @@ fn not_anthropic(m: &str) -> bool {
 fn rules() -> &'static [Rule] {
     static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
     RULES.get_or_init(|| {
-        let r = |kind, pat: &str, accept| Rule {
+        let r = |kind, anchors, pat: &str, accept| Rule {
             kind,
+            anchors,
             re: Regex::new(pat).expect("valid secret pattern"),
             accept,
         };
         vec![
             r(
-                "private key",
+                "private key", &["PRIVATE KEY"],
                 r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
                 any_match,
             ),
             r(
-                "JSON Web Token",
+                "JSON Web Token", &["eyJ"],
                 r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
                 any_match,
             ),
-            r("Anthropic key", r"sk-ant-[A-Za-z0-9_-]{32,}", any_match),
             r(
-                "OpenAI key",
+                "Anthropic key", &["sk-ant-"], r"sk-ant-[A-Za-z0-9_-]{32,}", any_match),
+            r(
+                "OpenAI key", &["sk-"],
                 r"sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{32,}",
                 not_anthropic,
             ),
-            r("GitHub token", r"gh[pousr]_[A-Za-z0-9]{36,}", any_match),
-            r("GitHub token", r"github_pat_[A-Za-z0-9_]{60,}", any_match),
-            r("AWS access key", r"(?:AKIA|ASIA)[0-9A-Z]{16}", any_match),
-            r("Stripe key", r"(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{24,}", any_match),
-            r("Slack token", r"xox[abprs]-[A-Za-z0-9-]{10,}", any_match),
-            r("Google API key", r"AIza[0-9A-Za-z_-]{35}", any_match),
+            r("GitHub token", &["ghp_", "gho_", "ghu_", "ghs_", "ghr_"], r"gh[pousr]_[A-Za-z0-9]{36,}", any_match),
+            r("GitHub token", &["github_pat_"], r"github_pat_[A-Za-z0-9_]{60,}", any_match),
+            r(
+                "AWS access key", &["AKIA", "ASIA"], r"(?:AKIA|ASIA)[0-9A-Z]{16}", any_match),
+            r(
+                "Stripe key", &["sk_", "rk_"], r"(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{24,}", any_match),
+            r(
+                "Slack token", &["xox"], r"xox[abprs]-[A-Za-z0-9-]{10,}", any_match),
+            r(
+                "Google API key", &["AIza"], r"AIza[0-9A-Za-z_-]{35}", any_match),
         ]
     })
 }
@@ -71,6 +79,9 @@ fn hidden(marker: &str, matched: &str) -> String {
 pub fn mask(text: &str) -> String {
     let mut out = text.to_string();
     for rule in rules() {
+        if !rule.anchors.iter().any(|a| out.contains(a)) {
+            continue;
+        }
         let mut next = String::with_capacity(out.len());
         let mut last = 0;
         for m in rule.re.find_iter(&out) {
@@ -109,6 +120,9 @@ fn pem_regexes() -> &'static (Regex, Regex) {
 
 /// Start of a `BEGIN ... PRIVATE KEY` line that has no END line after it.
 fn unterminated_pem_start(text: &str) -> Option<usize> {
+    if !text.contains("-----BEGIN") {
+        return None;
+    }
     let (begin, end) = pem_regexes();
     let last_end = end.find_iter(text).last().map_or(0, |m| m.end());
     begin.find_iter(text).map(|m| m.start()).find(|&s| s >= last_end)
@@ -156,6 +170,9 @@ fn move_before_spanning_match(text: &str, mut hold: usize) -> usize {
     loop {
         let before = hold;
         for rule in rules() {
+            if !rule.anchors.iter().any(|a| text.contains(a)) {
+                continue;
+            }
             for m in rule.re.find_iter(text) {
                 if m.start() < hold && m.end() > hold {
                     hold = m.start();
@@ -212,27 +229,30 @@ impl Redactor {
             return swallowed + &mask_final(&text);
         }
 
-        let mut hold = hold_start(&text);
-        if let Some(h) = header_in_progress(&text) {
+        // Text from an unterminated key header on stays held; only the part before it is scanned.
+        let pem = unterminated_pem_start(&text);
+        if let Some(p) = pem
+            && text.len() - p > MAX_HELD_PEM_BYTES
+        {
+            let keep = last_chars_start(&text, END_LOOKBEHIND_CHARS).max(p);
+            let mut out = swallowed + &mask(&text[..p]);
+            out.push_str(&hidden(PEM_MARKER, &text[p..keep]));
+            self.swallowing = true;
+            self.carry = text[keep..].to_string();
+            return out;
+        }
+        let work = &text[..pem.unwrap_or(text.len())];
+        let mut hold = hold_start(work);
+        if let Some(h) = header_in_progress(work) {
             hold = hold.min(h);
         }
-        hold = move_before_spanning_match(&text, hold);
-        if let Some(p) = unterminated_pem_start(&text) {
-            if text.len() - p > MAX_HELD_PEM_BYTES {
-                let keep = last_chars_start(&text, END_LOOKBEHIND_CHARS).max(p);
-                let mut out = swallowed + &mask(&text[..p]);
-                out.push_str(&hidden(PEM_MARKER, &text[p..keep]));
-                self.swallowing = true;
-                self.carry = text[keep..].to_string();
-                return out;
-            }
-            hold = hold.min(p);
-        }
+        hold = move_before_spanning_match(work, hold);
         self.carry = text[hold..].to_string();
         swallowed + &mask(&text[..hold])
     }
 
     /// Ends the stream: masks and returns whatever is still held.
+    #[cfg(test)]
     pub fn flush(&mut self) -> String {
         let out = self.push("", true);
         self.swallowing = false;

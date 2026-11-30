@@ -117,7 +117,7 @@ fn temp_path(target: &Path, n: u64) -> std::io::Result<PathBuf> {
     Ok(dir.join(format!(".{name}.local-mcp-{}-{n}.tmp", std::process::id())))
 }
 
-/// Creates `tmp` (new, mode 0600 from the first byte), writes and syncs `content`, calls
+/// Creates `tmp` (new, 0600 before the first data byte), writes and syncs `content`, calls
 /// `before_final_mode`, sets the final mode and renames over `target`. Only a temp file this
 /// call created is removed on failure; a pre-existing file at that name is never touched.
 fn stage_and_rename(
@@ -129,17 +129,19 @@ fn stage_and_rename(
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-    let mode = fs::metadata(target)
-        .ok()
-        .map(|m| m.permissions().mode() & 0o7777)
-        .unwrap_or(0o644);
+    let existing = fs::metadata(target).ok().map(|m| m.permissions().mode() & 0o7777);
+    // Created with 0666 so the kernel applies the process umask; no umask() call is needed.
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
+        .mode(0o666)
         .open(&tmp)?;
     // From here the file is ours.
     let result = (|| {
+        // Learn the umask-adjusted mode, then close the file to everyone else before any data.
+        let created = file.metadata()?.permissions().mode() & 0o7777;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        let mode = existing.unwrap_or(created);
         file.write_all(content)?;
         file.sync_all()?;
         drop(file);
@@ -155,7 +157,7 @@ fn stage_and_rename(
 
 /// Writes `content` to `target` through a temp file in the same folder, then renames it over
 /// the target. The temp file is 0600 while staged. An existing file keeps its permission bits
-/// (a new file gets 0644). The temp file is removed on failure.
+/// (a new file gets the mode the process umask gives it). The temp file is removed on failure.
 pub fn write_atomic(target: &Path, content: &[u8]) -> std::io::Result<()> {
     write_atomic_with(target, content, |_| {})
 }
@@ -266,6 +268,42 @@ mod tests {
         assert_eq!(staged, Some(0o600));
         assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o7777, 0o644);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Child half of the umask tests: runs only when the parent re-invokes this binary.
+    #[test]
+    fn umask_child() {
+        let Ok(spec) = std::env::var("LOCAL_MCP_UMASK_CHILD") else {
+            return;
+        };
+        let (mask, dir) = spec.split_once(':').unwrap();
+        unsafe { libc::umask(u32::from_str_radix(mask, 8).unwrap() as libc::mode_t) };
+        let target = PathBuf::from(dir).join("new.txt");
+        write_atomic(&target, b"data").unwrap();
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o7777;
+        println!("umask-child-mode={mode:o}");
+    }
+
+    /// Runs `umask_child` in a fresh process, so this process keeps its own umask.
+    fn mode_of_new_file_under_umask(mask: &str) -> String {
+        let dir = temp_dir(&format!("umask-{mask}"));
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "sandbox::tests::umask_child", "--nocapture"])
+            .env("LOCAL_MCP_UMASK_CHILD", format!("{mask}:{}", dir.display()))
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        fs::remove_dir_all(&dir).unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|l| l.strip_prefix("umask-child-mode=").map(str::to_string))
+            .expect("child did not run")
+    }
+
+    #[test]
+    fn a_new_file_follows_the_process_umask() {
+        assert_eq!(mode_of_new_file_under_umask("077"), "600");
+        assert_eq!(mode_of_new_file_under_umask("022"), "644");
     }
 
     #[test]
